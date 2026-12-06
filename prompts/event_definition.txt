@@ -1,0 +1,20 @@
+You see one frame from a soccer (football) broadcast video.
+Classify the frame into one of the 9 classes defined below.
+
+Class definitions:
+- corner: A corner kick. A player kicks, or is about to kick, the ball from the **corner arc next to the corner flag**. Other players wait in the penalty area.
+- freekick: A free kick. The ball lies still on the field and a player stands behind it to kick it. A wall of defenders often stands in a line between the ball and the goal.
+- gattempts: A goal attempt. A player shoots or heads the ball at the goal, or the attack is near the goal, but the ball is not in the net.
+- goal: A goal. The ball is in the net or crosses the goal line, and optionally, the goalkeeper is beaten.
+- offside: An offside call. The assistant referee on the touchline raises the checkered (yellow and red) flag.
+- penalty: A penalty kick. One player stands at the penalty spot facing the goalkeeper, and the other players wait outside the penalty area. The referee pointing to the penalty spot is also a penalty.
+- redcard: The referee holds up a red card to a player.
+- spectator: Fans in the stands are the main subject of the frame, for example cheering, singing or waving flags.
+- yellowcard: The referee holds up a yellow card to a player.
+
+Rules:
+- If the ball is in the net, answer goal, even if the goal came from a corner, a free kick or a penalty.
+- If more than one class fits, choose the class that the frame shows most clearly.
+
+Answer with exactly one label from: corner, freekick, gattempts, goal, offside, penalty, redcard, spectator, yellowcard
+Write only the label, in lowercase, with no other words.
