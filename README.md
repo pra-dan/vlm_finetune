@@ -33,3 +33,31 @@ This is the ready-to-use data:
 | yellowcard | 27 | 870 | 300 (19) | 50 (4) | 40 (4) |
 | **total** | 454 | 26612 | 2700 | 450 | 360 |
 
+Next, I need to refine the dataset as each input sample is multiple frames of a clip while the GT and prediction is to be a single class label. So what about the frames that dont belong to any of the nine classes? I use [this script](scripts/check_labels.py) to manually check label all frames in test set. The plan is to mark each image as "y" (yes), "n" or "u" (unsure). 
+Then we keep the "y" images, use a corrected label for "n" images and leave out the "u" images.
+
+```sh
+python scripts/check_labels.py
+# test.jsonl -> test_verified.jsonl
+```
+
+| label | checked | correct (y) | fixed (n) | dropped (u) | wrong or unsure (test-set label-noise rate) |
+|---|--:|--:|--:|--:|--:|
+| corner | 40 | 24 | 1 | 15 | 40% |
+| freekick | 40 | 28 | 1 | 11 | 30% |
+| gattempts | 40 | 24 | 1 | 15 | 40% |
+| goal | 40 | 15 | 9 | 16 | 62% |
+| offside | 40 | 40 | 0 | 0 | 0% |
+| penalty | 40 | 31 | 6 | 3 | 22% |
+| redcard | 40 | 35 | 0 | 5 | 12% |
+| spectator | 40 | 40 | 0 | 0 | 0% |
+| yellowcard | 40 | 36 | 0 | 4 | 10% |
+| **total** | 360 | 273 | 18 | 69 | 24% |
+
+### Eval
+We infer the model on test set save raw and final one-word answer. This script also prints the macro-F1, F1 per class, the confusion matrix and the number of invalid answers. 
+
+```sh
+# smoke test the pipeline end2end
+python scripts/eval.py --manifest splits/val.jsonl --limit 10 --out results/smoke
+```
