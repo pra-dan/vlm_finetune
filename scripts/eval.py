@@ -12,10 +12,9 @@ Scores:
   - macro-F1 over the classes in the manifest (headline), and accuracy
   - precision / recall / F1 per class, and the confusion matrix
   - number of invalid answers, with examples
-  - a 95% interval for macro-F1, by resampling whole clips (frames of one clip
-    are not independent)
-  - a clip score: the majority answer over each clip's frames, against the
-    majority label of the clip
+  - a 95% interval for macro-F1, by resampling whole clips: frames of one clip
+    look nearly the same, so the model's errors on them are not independent.
+    Each frame is still scored against its own label.
 
 Files in --out (default: results/<model>__<manifest name>/):
   predictions.jsonl  one line per image: raw answer, parsed label, tokens, latency
@@ -174,14 +173,9 @@ def score(preds: list[dict], n_boot: int) -> dict:
         idx = [i for c in rng.choice(len(clips), len(clips)) for i in by_clip[clips[c]]]
         boot.append(macro_f1([y_true[i] for i in idx], [y_pred[i] for i in idx]))
 
-    # Clip score: majority answer vs majority label.
-    ct, cp = [], []
-    for ids in by_clip.values():
-        ct.append(collections.Counter(y_true[i] for i in ids).most_common(1)[0][0])
-        cp.append(collections.Counter(y_pred[i] for i in ids).most_common(1)[0][0])
-
+    # Clips per class: a clip with frames of two classes counts for both.
     clips_per_class = collections.Counter(
-        collections.Counter(y_true[i] for i in ids).most_common(1)[0][0] for ids in by_clip.values())
+        c for ids in by_clip.values() for c in {y_true[i] for i in ids})
     return {
         "n_images": len(preds),
         "n_clips": len(clips),
@@ -190,7 +184,6 @@ def score(preds: list[dict], n_boot: int) -> dict:
         "accuracy": float(np.mean([a == b for a, b in zip(y_true, y_pred)])),
         "n_invalid": sum(p == INVALID for p in y_pred),
         "n_errors": sum(p["status"] == "error" for p in preds),
-        "clip_macro_f1": macro_f1(ct, cp),
         "per_class": {c: {"precision": float(prec[k]), "recall": float(rec[k]), "f1": float(f1[k]),
                           "n_images": int(sup[k]), "n_clips": clips_per_class[c]}
                       for k, c in enumerate(classes)},
@@ -213,10 +206,10 @@ def report(m: dict, info: dict) -> str:
         f"- Images: {m['n_images']} from {m['n_clips']} clips; "
         f"median prompt tokens {m['prompt_tokens_median']}",
         "",
-        "| macro-F1 | 95% interval (by clip) | accuracy | invalid answers | clip macro-F1 |",
-        "|--:|--:|--:|--:|--:|",
+        "| macro-F1 | 95% interval (by clip) | accuracy | invalid answers |",
+        "|--:|--:|--:|--:|",
         f"| **{m['macro_f1']:.3f}** | {ci_txt} | {m['accuracy']:.3f} | "
-        f"{m['n_invalid']} / {m['n_images']} | {m['clip_macro_f1']:.3f} |",
+        f"{m['n_invalid']} / {m['n_images']} |",
         "",
     ]
     if m["n_errors"]:
