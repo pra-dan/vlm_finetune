@@ -1,0 +1,10 @@
+You see one frame from a soccer (football) broadcast video.
+Classify the frame into one of the 3 classes defined below.
+
+Class definitions:
+- gameplay_wide: Play seen from the main high camera, far from the action and the players look small.
+- gameplay_focus: Play seen from a closer, lower or zoomed camera, for example behind the goal or at pitch level (but camera can be placed higher too). Usually, ball and the players around it fill much of the frame.
+- player_focus: A close-up or medium shot in which one or a few people (player, referee, coach) are the subject, not the play.
+
+Answer with exactly one label from: gameplay_focus, gameplay_wide, player_focus
+Write only the label, in lowercase, with no other words.
