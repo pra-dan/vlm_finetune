@@ -45,9 +45,10 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
     --prompt prompts/view_definition.txt --out results/Qwen_Qwen2.5-VL-3B-Instruct__4class_test
 ```
 
-- `max_pixels` 235200 scales a 1920×1080 frame down to 644×336, which is 276 image tokens. Without it, the frame becomes ~2,700 image tokens.
+- `max_pixels` 235200 scales a 1920×1080 frame down to 644×336 (closest to the target 640x360 - that keept the 16:9 ratio), which is 276 image tokens. Without the shrinking, the frame becomes ~2,700 image tokens. Note that it is an upper limit on image size, not a target size. The model reads an image as a grid of small square tiles, so the frame is shrunk until it fits under the limit, and then each side is trimmed down to a whole number of tiles. The trimming can only make the image smaller, so it ends up a bit under the limit: 644×336 rather than exactly 235,200 pixels. The limit was chosen to allow about 300 tiles, the same as the ideal 640×360 frames. After trimming, our frames use 276.
+- **Why not resize it myself using openCV?** Because it saves me the effort of calculating the size that fits in the prompt (and RAM) capacity when batched... so we can care just about vLLM.
 - With the default `--gpu-memory-utilization` (0.9), the server ran out of GPU memory at start-up and 0.85 works.
-- The weights take ~7.1GiB VRAM, leaving us with ~4.4GiB. Recently we found that the model's memory per token=36KiB, so allowing us 4.4*(1024*1024)/36 = 128,000 tokens.
+- The weights take ~7.2 GiB. At `--gpu-memory-utilization` 0.85, vLLM has ~2.1 GiB left for the KV cache: 60,448 tokens at 36 KiB per token. The model's default context (128,000 tokens) would not fit, so we set `--max-model-len` 4096
 
 ### Zero-shot 3B (the baseline)
 
@@ -86,3 +87,90 @@ pip install -r requirements-train.txt
 # one LoRA training step on one frame: checks the env and the GPU memory
 python scripts/check_train_env.py --image <any frame.jpg> --answer <its label>
 ```
+
+## Training the adapter
+
+```sh
+conda activate vlm-train
+python scripts/train_lora.py --name r16_e1 --wandb   # writes runs/r16_e1/ (gitignored)
+```
+
+[train_lora.py](scripts/train_lora.py) trains on all 7,326 train frames. Each example is a frame, the prompt and the frame's label as the answer. It is laid out exactly like an eval request, with the same chat template and the same image size (`max_pixels` 235200, 276 image tokens). The loss is on the answer tokens only.
+
+| setting | value |
+|---|---|
+| LoRA | rank 16, alpha 32, dropout 0.05, on the language model's attention and MLP layers (q, k, v, o, gate, up, down): 29.9M trainable parameters, 0.79% of the model |
+| frozen | the vision tower and all base weights, in bf16 (no quantisation) |
+| batch | 1 frame, 16 steps of gradient accumulation: 16 frames per optimizer step |
+| optimizer | AdamW, learning rate 1e-4, cosine schedule, 3% warm-up |
+| length | 1 epoch = 458 optimizer steps |
+| memory | gradient checkpointing; peak 8.6 GiB of 11.6 |
+| time | 57 min on the RTX 4070 Ti, ~6.8 s per step |
+
+During training, the script scores a fixed sample of 300 val frames (100 per class, spread over clips). It answers greedily and parses the answer with eval.py's strict rules. This runs once before training (the zero-shot score, from the same code) and then every 114 steps. The adapter with the best val macro-F1 is kept.
+
+| step | val macro-F1 | Focus F1 | Wide F1 | Player F1 |
+|--:|--:|--:|--:|--:|
+| 0 (zero-shot) | 0.591 | 0.60 | 0.36 | 0.82 |
+| 114 | 0.894 | 0.83 | 0.94 | 0.91 |
+| 228 | 0.912 | 0.86 | 0.96 | 0.91 |
+| **342 (kept)** | **0.923** | 0.88 | 0.96 | 0.92 |
+| 458 (end) | 0.915 | 0.87 | 0.96 | 0.92 |
+
+The training loss fell from 0.12 to about 0.02 by step 100 and stayed there. Most of the gain came in the first quarter of the epoch.
+
+### Test: the adapter against zero-shot
+
+vLLM serves the base model with the adapter on top, and eval.py asks for the adapter by name:
+
+```sh
+conda activate vllm
+vllm serve Qwen/Qwen2.5-VL-3B-Instruct --max-model-len 4096 --gpu-memory-utilization 0.85 \
+    --mm-processor-kwargs '{"max_pixels": 235200}' \
+    --enable-lora --max-lora-rank 16 --max-num-seqs 32 --lora-modules r16_e1=runs/r16_e1/adapter
+
+# in a second shell
+python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class \
+    --prompt prompts/view_definition.txt --model r16_e1 --out results/r16_e1__4class_test
+```
+
+| model | macro-F1 | 95% interval (by clip) | accuracy | invalid answers |
+|---|--:|--:|--:|--:|
+| 3B zero-shot | 0.722 | 0.671 – 0.772 | 0.727 | 0 / 300 |
+| 3B + LoRA (r16_e1) | **0.943** | 0.915 – 0.970 | 0.943 | 0 / 300 |
+
+| class | precision | recall | F1 (zero-shot → LoRA) |
+|---|--:|--:|--:|
+| gameplay_focus | 0.90 | 0.94 | 0.71 → 0.92 |
+| gameplay_wide | 0.99 | 0.98 | 0.59 → 0.98 |
+| player_focus | 0.94 | 0.91 | 0.87 → 0.92 |
+
+Confusion matrix of the adapter (rows: true label, columns: answer):
+
+| true \ answer | gameplay_focus | gameplay_wide | player_focus |
+|---|--:|--:|--:|
+| gameplay_focus | 94 | 1 | 5 |
+| gameplay_wide | 1 | 98 | 1 |
+| player_focus | 9 | · | 91 |
+
+Split by source (match A is the held-out match that gives half of each test class):
+
+| test part | frames | zero-shot macro-F1 | LoRA macro-F1 |
+|---|--:|--:|--:|
+| match A | 150 | 0.829 | 0.940 |
+| other sources | 150 | 0.572 | 0.947 |
+
+### Findings
+
+- **The gain is real.** The two 95% intervals do not overlap: 0.671 – 0.772 against 0.915 – 0.970.
+- **The adapter learned the camera view, not only the source.** Match A is unseen in training and has all three classes, and it still rose from 0.829 to 0.940. Every other test source improved or stayed the same.
+- **One gain is less clean.** The source of the zoomed-in Wide frames went from 9 to 52 of its 53 test frames correct. But in train, the frames from this source are almost all Wide, so part of this may be the adapter recognising the source rather than the view.
+- **What is left is Player vs Focus.** 9 Player frames were answered Focus, and 5 Focus frames were answered Player. Wide is almost solved (1 error each way).
+- **Val overstates the gain.** Zero-shot scored lower on val (0.591) than on test (0.722), and the val gain (+0.33) is bigger than the test gain (+0.22). Use val to compare runs, and report test.
+
+### Notes
+
+- The script uses the plain transformers `Trainer`, not TRL's `SFTTrainer`. It builds the batches and the loss mask itself, so `SFTTrainer` would add nothing.
+- vLLM loads the adapter as it is: no merge is needed to evaluate it.
+- With an adapter loaded, the server ran out of GPU memory at start-up until `--max-num-seqs 32` was added, which lowers the number of requests it prepares for at once (eval sends 16). It does not change the answers.
+- Each adapter is 120 MB: the LoRA weights are saved in float32.

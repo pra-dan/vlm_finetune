@@ -6,6 +6,8 @@ __pycache__/
 week2_plan.md
 temp
 results
+runs
+wandb
 splits/4class/
 split_4class.py
 
