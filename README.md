@@ -45,7 +45,20 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
     --prompt prompts/view_definition.txt --out results/Qwen_Qwen2.5-VL-3B-Instruct__4class_test
 ```
 
-- `max_pixels` 235200 scales a 1920×1080 frame down to 644×336 (closest to the target 640x360 - that keept the 16:9 ratio), which is 276 image tokens. Without the shrinking, the frame becomes ~2,700 image tokens. Note that it is an upper limit on image size, not a target size. The model reads an image as a grid of small square tiles, so the frame is shrunk until it fits under the limit, and then each side is trimmed down to a whole number of tiles. The trimming can only make the image smaller, so it ends up a bit under the limit: 644×336 rather than exactly 235,200 pixels. The limit was chosen to allow about 300 tiles, the same as the ideal 640×360 frames. After trimming, our frames use 276.
+- **Target image size: 640×360, about 300 image tokens.** The model reads an image as a grid of small square tiles, one token per tile, so the image size sets most of the cost of a request. A full 1920×1080 frame is ~2,700 image tokens. We aim for 640×360 instead, for three reasons:
+  - **The task needs only the layout of the frame:** how big the players look and how much of the pitch is visible. That is still clear at 640×360; fine detail is not needed. (The adapter later reached 0.943 macro-F1 at this size.)
+  - **Serving stays cheap:** a request is ~460 tokens instead of ~2,900, so about 130 requests fit in the KV cache at once instead of about 20.
+  - **Training fits on the 12 GB card.**
+
+  The B6 resolution test checks this choice against smaller and larger images.
+- **How `max_pixels` 235200 gets there.** It is an upper limit, not a size: 235,200 pixels is room for 300 tiles, the budget of a 640×360 frame. The frame is shrunk until it fits under the limit, to about 647×364, which is 640×360 in shape and size. Then each side is rounded down to a whole number of tiles, so the result can never exceed the limit: the width becomes 644 and the height 336, because 364 was just short of one more tile row. Our frames end up at 644×336, which is 276 image tokens and slightly wider than 16:9.
+- **How we know the tokens per image.** It comes from the model's own `preprocessor_config.json`: `patch_size` 14 and `merge_size` 2. The vision encoder cuts the image into 14×14-pixel patches and merges each 2×2 group into one token, **so one token covers a 28×28-pixel tile**. After the resize, tokens = (height / 28) × (width / 28). 
+
+  | frame | `max_pixels` | resized to | image tokens |
+  |---|--:|--:|--:|
+  | 1920×1080 | 235,200 | 644×336 | 276 |
+  | 640×360 | 235,200 | 644×364 | 299 |
+
 - **Why not resize it myself using openCV?** Because it saves me the effort of calculating the size that fits in the prompt (and RAM) capacity when batched... so we can care just about vLLM.
 - With the default `--gpu-memory-utilization` (0.9), the server ran out of GPU memory at start-up and 0.85 works.
 - The weights take ~7.2 GiB. At `--gpu-memory-utilization` 0.85, vLLM has ~2.1 GiB left for the KV cache: 60,448 tokens at 36 KiB per token. The model's default context (128,000 tokens) would not fit, so we set `--max-model-len` 4096
@@ -88,11 +101,28 @@ pip install -r requirements-train.txt
 python scripts/check_train_env.py --image <any frame.jpg> --answer <its label>
 ```
 
+## Notes on LoRA
+It would be right to quote the authors of LoRA here:
+> We take inspiration from Li et al. (2018a); Aghajanyan et al. (2020) which show that the learned over-parametrized models in fact reside on a low intrinsic dimension. We hypothesize that the change in weights during model adaptation also has a low “intrinsic rank”, leading to our proposed Low-Rank Adaptation (LoRA) approach.
+
+For simplicity, I'll use Parameter-Efficient fine-tuning (PEFT) for our LoRA. Referring to [HuggingFace for this](https://huggingface.co/docs/peft/main/en/conceptual_guides/lora). The model definition is what needs to locked first.
+```py
+model = get_peft_model(model, LoraConfig(r=args.rank,
+             lora_alpha=args.alpha, 
+             lora_dropout=args.dropout,
+             target_modules=LM_TARGETS, 
+             task_type="CAUSAL_LM")
+            )
+```
+- the **rank** is kept as 16 (the common default). [This HF page](https://huggingface.co/docs/peft/en/package_reference/lora) says: "A higher rank means the model has more parameters to train, but it also means the model has more learning capacity." Our problem consists of three classes, so we don't need a high-rank. Btw parameters grow in step with rank: about 15M at rank 8, 30M at 16, 60M at 32 ...
+- **Alpha** scales the correction by (alpha / rank). I will stick to the practice of setting is as 2xrank.
+- 
+
 ## Training the adapter
 
 ```sh
 conda activate vlm-train
-python scripts/train_lora.py --name r16_e1 --wandb   # writes runs/r16_e1/ (gitignored)
+python scripts/train_lora.py --name r16_e1 --wandb
 ```
 
 [train_lora.py](scripts/train_lora.py) trains on all 7,326 train frames. Each example is a frame, the prompt and the frame's label as the answer. It is laid out exactly like an eval request, with the same chat template and the same image size (`max_pixels` 235200, 276 image tokens). The loss is on the answer tokens only.
