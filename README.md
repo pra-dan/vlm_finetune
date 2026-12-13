@@ -18,11 +18,7 @@ I started with the event set of *A comprehensive dataset of soccer event images 
 | `gameplay_focus` | play from a closer, lower or zoomed camera; the ball and the players around it fill much of the frame |
 | `player_focus` | one or a few people (player, referee, coach) are the subject, not the play |
 
-The frames are mostly 1920×1080 (some 1280×720). The images are not in this repo; the manifests in [splits/4class/](splits/4class/) list them.
-
-```sh
-python scripts/split_4class.py   # temp/4_class -> splits/4class/{train,val,test}.jsonl, counts.md
-```
+The frames are mostly 1920×1080 (some 1280×720). The images are not in this repo. The split manifests (`splits/4class/`) and the script that builds them (`scripts/split_4class.py`) are not in it either; they are kept local.
 
 | split | gameplay_focus | gameplay_wide | player_focus | total | clips |
 |---|--:|--:|--:|--:|--:|
@@ -59,7 +55,7 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
   | 1920×1080 | 235,200 | 644×336 | 276 |
   | 640×360 | 235,200 | 644×364 | 299 |
 
-- **Why not resize it myself using openCV?** Because it saves me the effort of calculating the size that fits in the prompt (and RAM) capacity when batched... so we can care just about vLLM.
+- **Why not resize it myself using openCV?** Because it saves me the effort of calculating the size that fits in the prompt (and GPU memory) capacity when batched... so we can care just about vLLM.
 - With the default `--gpu-memory-utilization` (0.9), the server ran out of GPU memory at start-up and 0.85 works.
 - The weights take ~7.2 GiB. At `--gpu-memory-utilization` 0.85, vLLM has ~2.1 GiB left for the KV cache: 60,448 tokens at 36 KiB per token. The model's default context (128,000 tokens) would not fit, so we set `--max-model-len` 4096
 
@@ -70,7 +66,7 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
 | **0.722** | 0.671 – 0.772 | 0.727 | 0 / 300 |
 
 > Note on the "95% interval"
-> It is a range around macro-F1 that shows how much the score would change if the test was done on a different sample of clips. The current macro-F1 is one number from one sample of 284 clips. If we had drawn a different 284 clips, we'd get somewhat different score. **This interval tells how much of a wobble to expect (analogous to variance?). A score of 0.45 with a 95% interval of 0.30 to 0.60 means the true score is plausibly anywhere in that range.** This is how it is done: we repeat the sampling and scoring 1000 times (`--bootstrap`) and after sorting these 1000 scores, the 2.5th and 97.5th percentile are the interval's ends so the middle 95% is between them. A narrow interval means the score is stable and doesn't depend on which clips ended up in test set; a wide interval means the opposite.
+> It is a range around macro-F1 that shows how much the score would change if the test was done on a different sample of clips. The current macro-F1 is one number from one sample of 284 clips. If we had drawn a different 284 clips, we'd get somewhat different score. **This interval tells how much of a wobble to expect (analogous to roughly ±2 standard errors of the score instead to variance). A score of 0.45 with a 95% interval of 0.30 to 0.60 means the true score is plausibly anywhere in that range.** This is how it is done: we repeat the sampling and scoring 1000 times (`--bootstrap`) and after sorting these 1000 scores, the 2.5th and 97.5th percentile are the interval's ends so the middle 95% is between them. A narrow interval means the score is stable and doesn't depend on which clips ended up in test set; a wide interval means the opposite.
 
 | class | images | clips | precision | recall | F1 |
 |---|--:|--:|--:|--:|--:|
@@ -86,7 +82,7 @@ Confusion matrix (rows: true label, columns: answer):
 | gameplay_wide | 56 | 44 | · |
 | player_focus | 18 | 3 | 79 |
 
-The 3B answers `gameplay_focus` too often: 169 times, for 100 Focus frames. Most of its mistakes are Wide frames called Focus. Outside match A, 49 of the 50 Wide frames come from one source, and it gets 6 of them right. These frames come from the main high camera but are zoomed in further than the wide shots of match A, so the players look bigger. I label them Wide; the model reads them as Focus.
+The 3B answers `gameplay_focus` too often: 169 times, for 100 Focus frames. Most of its mistakes are Wide frames called Focus. Outside match A (the held-out match that gives half of each test class), 49 of the 50 Wide frames come from one source, and it gets 6 of them right. These frames come from the main high camera but are zoomed in further than the wide shots of match A, so the players look bigger. I label them Wide; the model reads them as Focus.
 
 So the bar for the adapter is 0.722 macro-F1 on this test set, with most of the room in Wide vs Focus.
 
@@ -116,7 +112,35 @@ model = get_peft_model(model, LoraConfig(r=args.rank,
 ```
 - the **rank** is kept as 16 (the common default). [This HF page](https://huggingface.co/docs/peft/en/package_reference/lora) says: "A higher rank means the model has more parameters to train, but it also means the model has more learning capacity." Our problem consists of three classes, so we don't need a high-rank. Btw parameters grow in step with rank: about 15M at rank 8, 30M at 16, 60M at 32 ...
 - **Alpha** scales the correction by (alpha / rank). I will stick to the practice of setting is as 2xrank.
-- 
+- **LM_TARGETS** is to pick trainable layers. It uses the pattern `.*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$`. 
+
+
+| piece | its purpose |
+|-|-|
+| `.*language_model.*` | we pick only the layers in  `language_model` and not the vision tower (`model.visual...`) |
+|`\.` | a literal dot just before the layer's own name (e.g `.q_proj`). Without this, we would also allow layers that merely ends in those letters such as `kv_q_proj` |
+| `(q_proj\|…\|down_proj)` | specifies the layers we wanna train - 4 in attention (`q`,`k`,`v`,`o`) and 3 in the MLP (`gate`,`up`,`down`) |
+| `$` | it makes the pattern match the layer itself, not anything nested inside it. |
+
+LoRA is added to 7 linear layers (q, k, v, o, gate, up, down) in each of the 36 language-model blocks. **That is 29.9M trainable parameters, 0.79% of the model's 3.78B**. The pattern filters for these layers in those blocks:
+| layer | weight shape (out × in) |
+|---|---|
+| `model.language_model.layers.0.self_attn.q_proj` | 2048 × 2048 |
+| `model.language_model.layers.0.self_attn.k_proj` | 256 × 2048 |
+| `model.language_model.layers.0.self_attn.v_proj` | 256 × 2048 |
+| `model.language_model.layers.0.self_attn.o_proj` | 2048 × 2048 |
+| `model.language_model.layers.0.mlp.gate_proj` | 11008 × 2048 |
+| `model.language_model.layers.0.mlp.up_proj` | 11008 × 2048 |
+| `model.language_model.layers.0.mlp.down_proj` | 2048 × 11008 |
+
+That is 7 layers x 36 = 252 weight matrices. 
+- We are not training 
+    - the vision tower and its MLP layers.
+    - the merger (`model.visual.merger`) that turns vision output into tokens. Dont confuse with the "merging the adapter", which is unrelated to this.
+    - the token embeddings and `lm_head`
+    - all normalization layers.
+
+Other variants of LoRA I found interesting were QLoRA, rsLORA and DoRA but the vanilla version suffices here.
 
 ## Training the adapter
 
@@ -125,19 +149,27 @@ conda activate vlm-train
 python scripts/train_lora.py --name r16_e1 --wandb
 ```
 
+- The `collator` turns training rows (image path + label) into tensors. Trainer calls it every batch (as batch=1, a single frame is called). 
+```sh
+<|im_start|>system     You are a helpful assistant. <|im_end|>      ignored
+<|im_start|>user       [276 image tokens] the prompt <|im_end|>     ignored
+<|im_start|>assistant                                               ignored
+gameplay_wide <|im_end|>                                            scored
+```
+ - The prompt part is built once with the model's chat template. For each row, the correct label and `<|im_end|>` are added as the assistant's reply. It also shrinks the image after loadingand turns the text and image into token ids. 
+ - The `+3` in `start = int((ids == self.im_start).nonzero()[-1]) + 3` skips the three tokens that open the reply i.e. <|im_start|>, assistant and a newline. 
+ - When compared to typical CV training pipelines, it fills the shoes of DataLoader's `collate_fn`.
+
 [train_lora.py](scripts/train_lora.py) trains on all 7,326 train frames. Each example is a frame, the prompt and the frame's label as the answer. It is laid out exactly like an eval request, with the same chat template and the same image size (`max_pixels` 235200, 276 image tokens). The loss is on the answer tokens only.
 
-| setting | value |
-|---|---|
-| LoRA | rank 16, alpha 32, dropout 0.05, on the language model's attention and MLP layers (q, k, v, o, gate, up, down): 29.9M trainable parameters, 0.79% of the model |
-| frozen | the vision tower and all base weights, in bf16 (no quantisation) |
-| batch | 1 frame, 16 steps of gradient accumulation: 16 frames per optimizer step |
-| optimizer | AdamW, learning rate 1e-4, cosine schedule, 3% warm-up |
-| length | 1 epoch = 458 optimizer steps |
-| memory | gradient checkpointing; peak 8.6 GiB of 11.6 |
-| time | 57 min on the RTX 4070 Ti, ~6.8 s per step |
+The optimizer steps are explained here:
+```sh
+frames per weight update = batch × grad_accum = 1 × 16  = 16
+steps per epoch          = ceil(7,326 / 16)            = 458
+total steps              = ceil(458 × epochs)          = 458   (or --max-steps, if set)
+```
 
-During training, the script scores a fixed sample of 300 val frames (100 per class, spread over clips). It answers greedily and parses the answer with eval.py's strict rules. This runs once before training (the zero-shot score, from the same code) and then every 114 steps. The adapter with the best val macro-F1 is kept.
+During training, the script scores a fixed sample of 300 val frames (100 per class, spread over clips). It answers greedily and parses the answer with eval.py's strict rules. This runs once before training (the zero-shot score, from the same code) and then every 114 steps. The adapter with the best val macro-F1 is kept (instead of using the loss as the metric).
 
 | step | val macro-F1 | Focus F1 | Wide F1 | Player F1 |
 |--:|--:|--:|--:|--:|
@@ -151,7 +183,7 @@ The training loss fell from 0.12 to about 0.02 by step 100 and stayed there. Mos
 
 ### Test: the adapter against zero-shot
 
-vLLM serves the base model with the adapter on top, and eval.py asks for the adapter by name:
+vLLM serves the base model with the adapter on top, and eval.py asks for the adapter by name: (**Observe the syntax**)
 
 ```sh
 conda activate vllm
@@ -183,7 +215,7 @@ Confusion matrix of the adapter (rows: true label, columns: answer):
 | gameplay_wide | 1 | 98 | 1 |
 | player_focus | 9 | · | 91 |
 
-Split by source (match A is the held-out match that gives half of each test class):
+Split by source:
 
 | test part | frames | zero-shot macro-F1 | LoRA macro-F1 |
 |---|--:|--:|--:|
@@ -196,11 +228,11 @@ Split by source (match A is the held-out match that gives half of each test clas
 - **The adapter learned the camera view, not only the source.** Match A is unseen in training and has all three classes, and it still rose from 0.829 to 0.940. Every other test source improved or stayed the same.
 - **One gain is less clean.** The source of the zoomed-in Wide frames went from 9 to 52 of its 53 test frames correct. But in train, the frames from this source are almost all Wide, so part of this may be the adapter recognising the source rather than the view.
 - **What is left is Player vs Focus.** 9 Player frames were answered Focus, and 5 Focus frames were answered Player. Wide is almost solved (1 error each way).
-- **Val overstates the gain.** Zero-shot scored lower on val (0.591) than on test (0.722), and the val gain (+0.33) is bigger than the test gain (+0.22). Use val to compare runs, and report test.
+- **Val overstates the gain.** Zero-shot scored lower on val (0.591) than on test (0.722), and the val gain (+0.33) is bigger than the test gain (+0.22).
 
 ### Notes
 
 - The script uses the plain transformers `Trainer`, not TRL's `SFTTrainer`. It builds the batches and the loss mask itself, so `SFTTrainer` would add nothing.
-- vLLM loads the adapter as it is: no merge is needed to evaluate it.
+- **vLLM loads the adapter as it is: no merge is needed to evaluate it.**
 - With an adapter loaded, the server ran out of GPU memory at start-up until `--max-num-seqs 32` was added, which lowers the number of requests it prepares for at once (eval sends 16). It does not change the answers.
 - Each adapter is 120 MB: the LoRA weights are saved in float32.
