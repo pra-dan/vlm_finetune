@@ -43,7 +43,7 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
 
 - **Target image size: 640×360, about 300 image tokens.** The model reads an image as a grid of small square tiles, one token per tile, so the image size sets most of the cost of a request. A full 1920×1080 frame is ~2,700 image tokens. We aim for 640×360 instead, for three reasons:
   - **The task needs only the layout of the frame:** how big the players look and how much of the pitch is visible. That is still clear at 640×360; fine detail is not needed. (The adapter later reached 0.943 macro-F1 at this size.)
-  - **Serving stays cheap:** a request is ~460 tokens instead of ~2,900, so about 130 requests fit in the KV cache at once instead of about 20.
+  - **Serving stays cheap:** a request is ~460 tokens instead of ~2,900, so about 125 requests fit in the KV cache at once instead of about 20.
   - **Training fits on the 12 GB card.**
 
   The B6 resolution test checks this choice against smaller and larger images.
@@ -57,7 +57,7 @@ python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class
 
 - **Why not resize it myself using openCV?** Because it saves me the effort of calculating the size that fits in the prompt (and GPU memory) capacity when batched... so we can care just about vLLM.
 - With the default `--gpu-memory-utilization` (0.9), the server ran out of GPU memory at start-up and 0.85 works.
-- The weights take ~7.2 GiB. At `--gpu-memory-utilization` 0.85, vLLM has ~2.1 GiB left for the KV cache: 60,448 tokens at 36 KiB per token. The model's default context (128,000 tokens) would not fit, so we set `--max-model-len` 4096
+- The weights take ~7.2 GiB. At `--gpu-memory-utilization` 0.85, vLLM has 1.97 GiB left for the KV cache: 57,424 tokens at 36 KiB per token. The model's default context (128,000 tokens) would not fit, so we set `--max-model-len` 4096
 
 ### Zero-shot 3B (the baseline)
 
@@ -236,3 +236,54 @@ Split by source:
 - **vLLM loads the adapter as it is: no merge is needed to evaluate it.**
 - With an adapter loaded, the server ran out of GPU memory at start-up until `--max-num-seqs 32` was added, which lowers the number of requests it prepares for at once (eval sends 16). It does not change the answers.
 - Each adapter is 120 MB: the LoRA weights are saved in float32.
+
+Two steps follow training, so that the tuned model can be served without `--enable-lora`, and in less memory.
+
+## Merging and quantising the adapter
+
+1. **Merge** the adapter into the bf16 base model. Each adapted weight becomes W + (alpha / rank) · B · A, stored in bf16 like the rest. Before saving, [merge_adapter.py](scripts/merge_adapter.py) compares the base model with the-adapter-on-top against the merged model, on 60 val frames.
+2. **Quantise the language model to FP8** with llm-compressor's `FP8_DYNAMIC` scheme ([quantize_fp8.py](scripts/quantize_fp8.py)). The weights of the language model's 252 linear layers, the LoRA layers we trained, are stored in FP8. vLLM converts the activations to FP8 on the fly. Actually an FP8 matrix multiply needs both its inputs in FP8: the layer's weights and the activations. FP8 can only represent values up to [-448, +448]. Similar to standardisation, we first normalize the activations to [0.0, 1.0]. i.e (x / MAX_VALUE)*448 where `448 / MAX_VALUE` is the scale. `FP8_DYNAMIC` takes each token's activation vector, finds its largest value and sets the MAX_VALUE. So the scale is worked out fresh for each token.
+The vision tower stays in bf16, as in Qwen's own AWQ checkpoint. So does `lm_head`, which shares its weights with the token embeddings.
+
+```sh
+conda activate vlm-train
+python scripts/merge_adapter.py --adapter runs/r16_e1/adapter --out runs/r16_e1/merged
+
+# llm-compressor gets its own env, so the vLLM training stayz untouched
+conda create -n quant python=3.12 -y && conda activate quant && pip install llmcompressor   # 0.15.0
+python scripts/quantize_fp8.py --model runs/r16_e1/merged --out runs/r16_e1/merged-fp8
+
+conda activate vllm
+vllm serve runs/r16_e1/merged-fp8 --served-model-name r16_e1_fp8 --max-model-len 4096 \
+    --gpu-memory-utilization 0.85 --mm-processor-kwargs '{"max_pixels": 235200}'
+
+python scripts/eval.py --manifest splits/4class/test.jsonl --images temp/4_class \
+    --prompt prompts/view_definition.txt --model r16_e1_fp8 --out results/r16_e1_fp8__4class_test
+```
+
+The merged bf16 model is served and scored the same way, see here `runs/r16_e1/merged`.
+
+### Results
+
+| model | macro-F1 | 95% interval (by clip) | Focus F1 | Wide F1 | Player F1 | weights in GPU memory | KV cache |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 3B + adapter | 0.943 | 0.915 – 0.970 | 0.92 | 0.98 | 0.92 | 7.21 GiB | 60,448 tokens* |
+| merged, bf16 | 0.943 | 0.916 – 0.970 | 0.92 | 0.98 | 0.92 | 7.16 GiB | 57,472 tokens |
+| merged, language model in FP8 | **0.937** | 0.908 – 0.963 | 0.91 | 0.98 | 0.91 | **4.60 GiB** | **129,968 tokens** |
+
+All three gave 0 invalid answers out of 300. The weights column is vLLM's `Model loading took` line. All three servers ran at `--gpu-memory-utilization` 0.85.
+
+\* The adapter's server ran with `--max-num-seqs 32` (see the notes above) and the other two with vLLM's default, so its KV cache size is not comparable with theirs.
+
+### Findings
+
+- **Merging changes nothing measurable.** The test score is 0.943 either way, and only 2 of 300 answers changed, one in each direction. Storing W + (alpha / rank) · B · A in bf16 rounds it, so a frame close to the boundary can flip. In the merge script's own check, 1 of 60 val frames did (a Wide frame became Focus).
+- **FP8 costs nothing measurable either.** The drop of 0.007 is within noise: the interval includes 0. Wide is unchanged; the few lost frames are Player vs Focus, the confusion that was already left.
+- **The memory saving is close to the plan's prediction:** ~4.7 GB predicted, 4.60 GiB (4.94 GB) measured. The weights shrank by 2.56 GiB. At the same `--gpu-memory-utilization`, the KV cache grew from 57,472 to 129,968 tokens (2.3×): about 280 requests of 460 tokens at once instead of about 125.
+- **vLLM ran the FP8 layers on the FP8 tensor cores.** The log names `CutlassFP8ScaledMMLinearKernel` for `CompressedTensorsW8A8Fp8`: on this Ada GPU, that is the native FP8 kernel, not Marlin. Speed is measured in B6.
+
+### Notes
+
+- The merge check does not stop on a changed answer, since bf16 rounding can cause one; the test eval decides. It stops if LoRA weights are left, if a weight is not in bf16, or if an answer is not a class name. The changed frames are saved in `merge_check.json`.
+- In the `quant` env, transformers cannot save the Qwen processor without torchvision. So the script copies the processor and tokenizer files from the merged model unchanged.
+- On disk, the merged model takes 7.1 GB and the FP8 model 4.5 GB.
